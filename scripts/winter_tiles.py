@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Cloud-free winter tiles from public Sentinel-2 L2A (Earth Search, AWS).
 
-For every pixel, the newest pass of the last --days days where it was
-clear: scene classification without cloud, cirrus or shadow, not bright
-in SWIR (snow is dark there, cloud is not) and not much darker than the
-same place on the other clear days (cloud shadow on snow). Where no pass
-was clear, the least cloudy one. Natural colour stretched for
+A pixel is clear when the scene classification has no cloud, cirrus or
+shadow there, it is not bright in SWIR (snow is dark there, cloud is not),
+it is not much darker than the same place on the other clear days (cloud
+shadow on snow) and it is not next to a cloud. For each z11 block, the
+newest pass of the last --days days that is almost all clear over it is
+the base picture (else the clearest one); other passes only fill where it
+is cloudy, so the block doesn't become a patchwork of days. Natural colour stretched for
 snow (up to 1.15 reflectance, gamma 0.6), as the app's Copernicus layer.
 
 Output: XYZ tiles {z}/{x}/{y}.webp (256 px, Web Mercator) from --zmin to
@@ -26,7 +28,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import rasterio
-from PIL import Image
+from PIL import Image, ImageFilter
 from rasterio.enums import Resampling
 from rasterio.warp import reproject, transform_bounds
 from rasterio.windows import from_bounds
@@ -50,6 +52,11 @@ MARGIN = 10
 # the usual brightness is worked out on a grid REF_SCALE times coarser.
 SHADOW = 0.55
 REF_SCALE = 8
+
+# A pass this clear over a block is used whole before any other; cloud
+# masks grow by a ring of CLOUD_RING pixels (odd, ~45 m at zoom 14).
+GOOD = 0.9
+CLOUD_RING = 15
 
 BLOCK_ZOOM = 11  # work unit: one z11 tile = 2^(zmax-11) z(max) tiles a side
 R = 6378137.0
@@ -177,11 +184,14 @@ def cloud_score(scl, green, swir):
     return score
 
 
-def reference_brightness(bounds, scenes, lonlat, n):
-    """Per pixel (at [n] x [n]), the usual green reflectance of the clear
-    passes (75th percentile): a pass much darker than this is under a
-    cloud shadow."""
-    stack = []
+def survey(bounds, scenes, lonlat, n):
+    """Coarse look ([n] x [n]) at every pass over the block.
+
+    Returns the usual green reflectance of the clear passes per pixel
+    (75th percentile: a pass much darker than this is under a cloud
+    shadow) and, per scene id, (share of the block with data, clear share
+    of that)."""
+    looks = []
     for s in scenes:
         w, so, e, no = s["bbox"]
         if e < lonlat[0] or w > lonlat[2] or no < lonlat[1] or so > lonlat[3]:
@@ -197,16 +207,36 @@ def reference_brightness(bounds, scenes, lonlat, n):
             )
         except rasterio.errors.RasterioIOError:
             continue
-        g[(scl == 0) | (cloud_score(scl, g, sw) >= CLEAR)] = np.nan
-        stack.append(g)
-    if not stack:
-        return np.full((n, n), np.nan, np.float32)
-    with np.errstate(all="ignore"):
-        import warnings
+        valid = scl != 0
+        looks.append((s["id"], valid, g, valid & (cloud_score(scl, g, sw) < CLEAR)))
+    if not looks:
+        return np.full((n, n), np.nan, np.float32), {}
+    stack = np.stack([np.where(c, g, np.nan) for _, _, g, c in looks])
+    import warnings
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            return np.nanpercentile(np.stack(stack), 75, axis=0).astype(np.float32)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ref = np.nanpercentile(stack, 75, axis=0).astype(np.float32)
+    shares = {}
+    for sid, valid, g, c in looks:
+        clear = c & ~((ref > 0.3) & (g < ref * SHADOW))
+        nv = int(valid.sum())
+        shares[sid] = (nv / valid.size, clear.sum() / nv if nv else 0.0)
+    return ref, shares
+
+
+def order_for_block(scenes, shares):
+    """Passes in the order they fill the block: first the newest ones that
+    cover most of it almost cloud-free (one clean picture instead of a
+    patchwork of days), then the others, clearest first."""
+    good, rest = [], []
+    for s in scenes:
+        if s["id"] not in shares:
+            continue
+        cover, clear = shares[s["id"]]
+        (good if cover > 0.3 and clear >= GOOD else rest).append(s)
+    rest.sort(key=lambda s: -shares[s["id"]][1])
+    return good + rest  # [scenes] is newest first already
 
 
 def render_block(bx, by, scenes, zmax):
@@ -220,7 +250,8 @@ def render_block(bx, by, scenes, zmax):
     best = np.full(shape, np.inf, np.float32)  # cloud score of the pixel kept
     used = set()
     lo = n // REF_SCALE
-    ref = reference_brightness(bounds, scenes, lonlat, lo)
+    ref, shares = survey(bounds, scenes, lonlat, lo)
+    scenes = order_for_block(scenes, shares)
     # Smooth upsampling, so no blocks show where the reference changes.
     ref = np.asarray(
         Image.fromarray(np.nan_to_num(ref), "F").resize((n, n), Image.BILINEAR)
@@ -236,8 +267,8 @@ def render_block(bx, by, scenes, zmax):
             if scl is None:
                 continue
             valid = scl != 0
-            # Newest first: an older pass only wins if it is clearer by a
-            # margin, so a clear recent pass beats an older one.
+            # In block order: a later pass only wins if it is clearer by a
+            # margin, so the base picture is kept where it is clear.
             if not (valid & (best >= CLEAR)).any():
                 continue
             refl = {}
@@ -250,6 +281,10 @@ def render_block(bx, by, scenes, zmax):
         score = cloud_score(scl, refl["green"], refl["swir16"])
         # Cloud shadow: far darker than the same place on clear days.
         score[(ref > 0.3) & (refl["green"] < ref * SHADOW)] += 40
+        # Cloud edges are thin and slip through: a ring round every cloud.
+        cloudy = Image.fromarray(((score >= CLEAR) * 255).astype(np.uint8))
+        ring = np.asarray(cloudy.filter(ImageFilter.MaxFilter(CLOUD_RING))) > 0
+        score[ring] = np.maximum(score[ring], CLEAR + MARGIN)
         take = valid & (best >= CLEAR) & (score + MARGIN < best)
         if not take.any():
             continue
