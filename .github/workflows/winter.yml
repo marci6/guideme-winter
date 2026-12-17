@@ -1,0 +1,46 @@
+name: Update winter tiles
+
+# Every 2 days: cloud-free Sentinel-2 composite of the last 20 days over
+# Valle d'Aosta and the French and Swiss massifs near it, as XYZ tiles
+# (scripts/winter_tiles.py, public Sentinel-2 L2A on AWS).
+#
+# The tiles go to the gh-pages branch (served by GitHub Pages) as a single
+# commit that replaces the previous one, so old tiles don't pile up.
+on:
+  schedule:
+    - cron: "41 4 */2 * *"   # every 2 days, 04:41 UTC
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [scripts/winter_tiles.py, .github/workflows/winter.yml]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: winter-tiles
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install rasterio numpy pillow
+      - name: Build tiles
+        run: python scripts/winter_tiles.py --out site --days 20 --workers 4
+      - name: Publish to gh-pages
+        run: |
+          cd site
+          touch .nojekyll
+          git init -q -b gh-pages
+          git config user.name "guideme-bot"
+          git config user.email "guideme-bot@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Winter tiles $(date -u +%F)"
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" gh-pages
