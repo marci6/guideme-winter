@@ -7,7 +7,8 @@ it is not much darker than the same place on the other clear days (cloud
 shadow on snow) and it is not next to a cloud. For each z11 block, the
 newest pass of the last --days days that is almost all clear over it is
 the base picture (else the clearest one); other passes only fill where it
-is cloudy, so the block doesn't become a patchwork of days. Natural colour stretched for
+is cloudy, so the block doesn't become a patchwork of days. Where every
+pass of those days was cloudy, older passes (back to --fill-days) fill in. Natural colour stretched for
 snow (up to 1.15 reflectance, gamma 0.6), as the app's Copernicus layer.
 
 Output: XYZ tiles {z}/{x}/{y}.webp (256 px, Web Mercator) from --zmin to
@@ -226,17 +227,25 @@ def survey(bounds, scenes, lonlat, n):
 
 
 def order_for_block(scenes, shares):
-    """Passes in the order they fill the block: first the newest ones that
-    cover most of it almost cloud-free (one clean picture instead of a
-    patchwork of days), then the others, clearest first."""
-    good, rest = [], []
+    """Passes in the order they fill the block: first the newest recent
+    ones that cover most of it almost cloud-free (one clean picture instead
+    of a patchwork of days), then the other recent ones, clearest first,
+    then the older ones (only where the recent ones were all cloudy),
+    clearest first."""
+    good, rest, old = [], [], []
     for s in scenes:
         if s["id"] not in shares:
             continue
         cover, clear = shares[s["id"]]
-        (good if cover > 0.3 and clear >= GOOD else rest).append(s)
+        if not s.get("recent", True):
+            old.append(s)
+        elif cover > 0.3 and clear >= GOOD:
+            good.append(s)
+        else:
+            rest.append(s)
     rest.sort(key=lambda s: -shares[s["id"]][1])
-    return good + rest  # [scenes] is newest first already
+    old.sort(key=lambda s: -shares[s["id"]][1])
+    return good + rest + old  # [scenes] is newest first already
 
 
 def render_block(bx, by, scenes, zmax):
@@ -343,6 +352,12 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--bbox", type=float, nargs=4, default=DEFAULT_BBOX)
     ap.add_argument("--days", type=int, default=20)
+    ap.add_argument(
+        "--fill-days",
+        type=int,
+        default=40,
+        help="older passes, back to this many days, fill what stayed cloudy",
+    )
     ap.add_argument("--zmax", type=int, default=14)
     ap.add_argument("--zmin", type=int, default=8)
     ap.add_argument("--workers", type=int, default=4)
@@ -351,8 +366,11 @@ def main():
     today = (
         dt.date.fromisoformat(a.today) if a.today else dt.datetime.now(dt.timezone.utc).date()
     )
-    scenes = search(a.bbox, a.days, today)
-    log(len(scenes), "scenes")
+    scenes = search(a.bbox, max(a.days, a.fill_days), today)
+    since = (today - dt.timedelta(days=a.days)).isoformat()
+    for s in scenes:
+        s["recent"] = s["time"][:10] >= since
+    log(len(scenes), "scenes", sum(s["recent"] for s in scenes), "recent")
     x0, y0, x1, y1 = tile_range(a.bbox, BLOCK_ZOOM)
     blocks = [(x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)]
     used = set()
@@ -373,6 +391,7 @@ def main():
         "updated": dt.datetime.now(dt.timezone.utc).isoformat(timespec="minutes"),
         "from": (today - dt.timedelta(days=a.days)).isoformat(),
         "to": today.isoformat(),
+        "fillFrom": (today - dt.timedelta(days=a.fill_days)).isoformat(),
         "days": sorted(used, reverse=True),
         "clear": round(clear_sum / max(1, len(blocks)), 3),
         "minzoom": a.zmin,
